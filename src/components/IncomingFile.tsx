@@ -23,7 +23,7 @@ import { Download, FolderOpen, X } from 'lucide-react';
 import { api } from '../lib/bridge';
 import { pickFolder } from '../lib/picker';
 import { useStore } from '../lib/store';
-import { formatBytes, mimeKind } from '../lib/utils';
+import { formatBytes, mimeKind, isRemote } from '../lib/utils';
 import { Avatar } from './Avatar';
 import { Button, Modal } from './ui';
 import type { Share } from '../lib/types';
@@ -79,6 +79,7 @@ export function IncomingFile() {
           emoji={peer?.emoji}
           src={peer?.avatar}
           size={40}
+          remote={isRemote(peer)}
         />
         <div className="min-w-0">
           <p className="text-sm font-medium truncate">{offer.name}</p>

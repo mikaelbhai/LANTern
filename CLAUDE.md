@@ -89,6 +89,8 @@ envelope `kind` to a frontend event (`chat` → `message:received`, `game` →
 sides. Links are generation-guarded: both ends dial, so two links to one peer
 exist briefly and the loser's teardown must not evict the winner.
 
+**Tailscale.** Not embedded: `tailscale.rs` asks the Tailscale app already on the computer (`tailscale status --json`), probes each online device on LANTern's port once a minute, and saves the ones that answer like a typed address (`remember_upstream`), which gossips them to phones that cannot read the tailnet themselves. `dialable()` allows 100.64/10; MagicDNS names are accepted only when typed (`remember_typed`), never from gossip. Offer URLs use `Peer.local_address`, not `net.ip`, or a tailnet peer is handed a LAN address it cannot reach.
+
 **Identity — the trap.** A device has three names and they are not
 interchangeable:
 

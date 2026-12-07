@@ -22,8 +22,13 @@ pub fn interfaces() -> Vec<Interface> {
                     _ => "255.255.255.0".to_string(),
                 };
                 let ip = v4.to_string();
+                let kind = if looks_like_tailnet(&i.name, &ip, &mask) {
+                    "tailscale".to_string()
+                } else {
+                    classify(&i.name)
+                };
                 Some(Interface {
-                    kind: classify(&i.name),
+                    kind,
                     name: i.name.clone(),
                     cidr: cidr_for(&ip, &mask),
                     ip,
@@ -69,21 +74,71 @@ pub fn primary_ip() -> String {
     // would actually use, which is a more reliable answer than guessing from
     // the interface list.
     use std::net::UdpSocket;
+    let mut routed = None;
     if let Ok(sock) = UdpSocket::bind("0.0.0.0:0") {
         if sock.connect("192.0.2.1:9").is_ok() {
             if let Ok(addr) = sock.local_addr() {
                 if let IpAddr::V4(v4) = addr.ip() {
                     if !v4.is_loopback() && !v4.is_unspecified() {
-                        return v4.to_string();
+                        routed = Some(v4);
                     }
                 }
             }
         }
     }
-    interfaces()
-        .first()
+    choose_primary(routed, &interfaces())
+}
+
+/// The address this machine is known by: the one the route to the outside would
+/// use, unless that is a tailnet address.
+///
+/// With a Tailscale exit node selected the default route goes through the
+/// tailnet, so the route answer is the 100.x address - and then every
+/// announcement, and the address every file offer pointed at, became one that
+/// only the tailnet can reach. The LAN address is the one that is this machine's
+/// own; the tailnet is reached through the link itself (see `Peer::local_address`).
+pub fn choose_primary(routed: Option<Ipv4Addr>, interfaces: &[Interface]) -> String {
+    let tailnet = |ip: Ipv4Addr| {
+        interfaces
+            .iter()
+            .any(|i| i.ip == ip.to_string() && is_tailnet(i))
+    };
+    if let Some(ip) = routed {
+        if !tailnet(ip) {
+            return ip.to_string();
+        }
+    }
+    // Not routed, or routed through the tailnet: a private LAN interface if there
+    // is one, whatever it is called.
+    interfaces
+        .iter()
+        .find(|i| !is_tailnet(i) && octets(&i.ip).is_some_and(is_private))
+        .or_else(|| interfaces.iter().find(|i| !is_tailnet(i)))
+        .or_else(|| interfaces.first())
         .map(|i| i.ip.clone())
+        .or_else(|| routed.map(|ip| ip.to_string()))
         .unwrap_or_else(|| "127.0.0.1".into())
+}
+
+/// Whether an interface is Tailscale's.
+///
+/// By its name where it has one (`Tailscale` on Windows, `tailscale0` on Linux),
+/// and by what is true of all of them: a 100.64.0.0/10 address on a /32. The
+/// address alone is not enough - a phone on mobile data is given carrier-grade
+/// NAT space too, on a network of its own.
+pub fn looks_like_tailnet(name: &str, ip: &str, mask: &str) -> bool {
+    let named = name.to_ascii_lowercase().contains("tailscale");
+    let address = ip.parse::<Ipv4Addr>().map(crate::signaling::is_cgnat).unwrap_or(false);
+    named || (address && mask == "255.255.255.255")
+}
+
+pub fn is_tailnet(interface: &Interface) -> bool {
+    interface.kind == "tailscale" || looks_like_tailnet(&interface.name, &interface.ip, &interface.mask)
+}
+
+/// The interfaces that are networks somebody is on, without the tailnet's.
+fn lans(interfaces: &[Interface]) -> Vec<Interface> {
+    interfaces.iter().filter(|i| !is_tailnet(i)).cloned().collect()
 }
 
 /// Conventional gateway guess: host .1 on the local subnet.
@@ -153,6 +208,7 @@ pub fn is_private_addr(ip: &str) -> bool {
 ///
 /// Returned as pairs of interface names so the window can name them.
 pub fn same_subnet_clashes(interfaces: &[Interface]) -> Vec<SubnetClash> {
+    let interfaces = &lans(interfaces);
     let mut clashes = Vec::new();
     for (i, a) in interfaces.iter().enumerate() {
         for b in interfaces.iter().skip(i + 1) {
@@ -196,6 +252,9 @@ fn share_a_subnet(a: &Interface, b: &Interface) -> bool {
 /// cards on one subnet reach one network, and answering yes to that made the
 /// window report two routers in series where there was a duplicated cable.
 pub fn spans_two_networks(interfaces: &[Interface]) -> bool {
+    // The tailnet is not a second router: a machine with Tailscale on is on one
+    // network, and used to be reported as two.
+    let interfaces = &lans(interfaces);
     interfaces.iter().enumerate().any(|(i, a)| {
         // Link-local means no lease; it is not a network anybody is on.
         octets(&a.ip).is_some_and(|o| !(o[0] == 169 && o[1] == 254))
@@ -454,5 +513,68 @@ mod subnet_tests {
         ];
         let _ = same_subnet_clashes(&ifaces);
         let _ = spans_two_networks(&ifaces);
+    }
+}
+
+#[cfg(test)]
+mod tailnet_tests {
+    use super::*;
+
+    fn iface(name: &str, ip: &str, mask: &str) -> Interface {
+        let kind = if looks_like_tailnet(name, ip, mask) { "tailscale" } else { "ethernet" };
+        Interface { name: name.into(), ip: ip.into(), kind: kind.into(), mask: mask.into(), cidr: String::new() }
+    }
+
+    /// This PC: the LAN card and the Tailscale adapter, as Windows reports them.
+    fn this_pc() -> Vec<Interface> {
+        vec![
+            iface("Ethernet", "192.168.100.67", "255.255.255.0"),
+            iface("Tailscale", "100.102.12.107", "255.255.255.255"),
+        ]
+    }
+
+    #[test]
+    fn a_tailnet_interface_is_told_by_its_name_or_by_being_a_single_cgnat_address() {
+        assert!(looks_like_tailnet("Tailscale", "100.102.12.107", "255.255.255.255"));
+        assert!(looks_like_tailnet("tailscale0", "100.1.2.3", "255.255.255.255"));
+        // The Android tunnel has no telling name, but is a lone 100.64/10 address.
+        assert!(looks_like_tailnet("tun1", "100.120.206.45", "255.255.255.255"));
+        // A phone's mobile network is carrier-grade NAT space too, but it is a network, not a /32.
+        assert!(!looks_like_tailnet("rmnet_data0", "100.72.40.9", "255.255.255.252"));
+        assert!(!looks_like_tailnet("Ethernet", "192.168.100.67", "255.255.255.0"));
+        assert!(!looks_like_tailnet("tun0", "10.8.0.2", "255.255.255.255"), "another VPN is not Tailscale");
+    }
+
+    #[test]
+    fn having_tailscale_is_not_having_two_networks() {
+        let ifaces = this_pc();
+        assert!(!spans_two_networks(&ifaces), "every Tailscale machine was reported as two networks");
+        assert!(same_subnet_clashes(&ifaces).is_empty());
+        // A real second network still counts, tailnet or not.
+        let mut two = this_pc();
+        two.push(iface("Wi-Fi", "10.0.0.5", "255.255.255.0"));
+        assert!(spans_two_networks(&two));
+    }
+
+    #[test]
+    fn the_address_is_the_lans_even_when_an_exit_node_routes_everything_through_the_tailnet() {
+        let ifaces = this_pc();
+        // Normal: the route out goes by the LAN.
+        assert_eq!(choose_primary(Some("192.168.100.67".parse().unwrap()), &ifaces), "192.168.100.67");
+        // Exit node on: the OS says the route out is the tailnet address.
+        assert_eq!(choose_primary(Some("100.102.12.107".parse().unwrap()), &ifaces), "192.168.100.67");
+        // The tailnet first in the list changes nothing.
+        let mut flipped = this_pc();
+        flipped.reverse();
+        assert_eq!(choose_primary(Some("100.102.12.107".parse().unwrap()), &flipped), "192.168.100.67");
+        assert_eq!(choose_primary(None, &flipped), "192.168.100.67");
+    }
+
+    #[test]
+    fn a_machine_that_is_only_on_the_tailnet_is_known_by_it() {
+        // No LAN at all (a phone on mobile data with Tailscale): the tailnet address is better than none.
+        let only = vec![iface("tun1", "100.120.206.45", "255.255.255.255")];
+        assert_eq!(choose_primary(Some("100.120.206.45".parse().unwrap()), &only), "100.120.206.45");
+        assert_eq!(choose_primary(None, &[]), "127.0.0.1");
     }
 }

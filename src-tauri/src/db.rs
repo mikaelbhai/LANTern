@@ -327,6 +327,13 @@ pub(crate) fn migrate(conn: &Connection) -> anyhow::Result<()> {
         )",
         [],
     );
+    // 1 for something a person typed on this device, which may be a name (a
+    // MagicDNS name on a tailnet) and is never passed on; 0 for a number,
+    // which is. Added after the table existed, so older databases get it here.
+    let _ = conn.execute(
+        "ALTER TABLE upstream_peers ADD COLUMN manual INTEGER NOT NULL DEFAULT 0",
+        [],
+    );
 
     // A pass phrase per rating tier, set by the host.
     //

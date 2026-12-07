@@ -749,7 +749,8 @@ pub fn announce_upstreams(state: &AppState) {
         )
     });
 
-    for up in known_upstreams(state) {
+    // Numbers only: a name a person typed here is for this device, not for everybody.
+    for up in shareable_upstreams(state) {
         for device in &mine {
             links.send(
                 device,
@@ -942,15 +943,152 @@ pub async fn dial(
     address: String,
     port: u16,
 ) -> std::io::Result<()> {
-    let stream = tokio::time::timeout(
+    dial_reporting(app, state, links, address, port).await.1
+}
+
+/// `dial`, saying whether a connection was made at all.
+///
+/// The two ways it can end are not the same to the caller: an address that
+/// never answered is worth leaving alone for a while, and a link that was made
+/// and later dropped is worth dialling again at once.
+async fn dial_reporting(
+    app: AppHandle,
+    state: AppState,
+    links: Links,
+    address: String,
+    port: u16,
+) -> (bool, std::io::Result<()>) {
+    let stream = match tokio::time::timeout(
         std::time::Duration::from_secs(4),
         TcpStream::connect((address.as_str(), port)),
     )
     .await
-    .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "dial timed out"))??;
+    {
+        Err(_) => {
+            return (false, Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "dial timed out")))
+        }
+        Ok(Err(e)) => return (false, Err(e)),
+        Ok(Ok(stream)) => stream,
+    };
 
     let inbound = spawn_delivery(app, state.clone());
-    handle(state, links, stream, true, inbound).await
+    (true, handle(state, links, stream, true, inbound).await)
+}
+
+/// Which dials are running, and which addresses to leave alone for a while.
+///
+/// `reconcile` used to await each dial, and a dial runs for as long as its link
+/// lives. So once the first address connected the loop never reached the rest,
+/// and every address that did not answer cost four seconds a pass. With several
+/// saved addresses - and a tailnet has several, many of them unreachable from any
+/// one device - that stalled reconnection of everything, the LAN included.
+///
+/// Now every dial is its own task. An address is dialled once at a time (it is
+/// `busy` until its link ends), and one that never answered waits 30 s, then 60,
+/// then up to 10 minutes, before being tried again.
+#[derive(Default)]
+pub struct DialSet {
+    busy: std::collections::HashSet<String>,
+    failed: HashMap<String, (u32, std::time::Instant)>,
+}
+
+impl DialSet {
+    const FIRST_BACKOFF_SECS: u64 = 30;
+    const MAX_BACKOFF_SECS: u64 = 600;
+
+    pub fn key(address: &str, port: u16) -> String {
+        format!("{address}:{port}")
+    }
+
+    fn backoff(failures: u32) -> std::time::Duration {
+        let secs = Self::FIRST_BACKOFF_SECS
+            .saturating_mul(1u64 << failures.saturating_sub(1).min(10))
+            .min(Self::MAX_BACKOFF_SECS);
+        std::time::Duration::from_secs(secs)
+    }
+
+    /// Whether to dial `key` now. When it says yes, it is marked busy.
+    pub fn begin(&mut self, key: &str, now: std::time::Instant) -> bool {
+        if self.busy.contains(key) {
+            return false;
+        }
+        if let Some((failures, at)) = self.failed.get(key) {
+            if now < *at + Self::backoff(*failures) {
+                return false;
+            }
+        }
+        self.busy.insert(key.to_string());
+        true
+    }
+
+    /// Whether `key` has failed and has not connected since.
+    pub fn has_failed(&self, key: &str) -> bool {
+        self.failed.contains_key(key)
+    }
+
+    /// A connection was made (and has since ended): earlier failures are forgotten.
+    pub fn linked(&mut self, key: &str) {
+        self.busy.remove(key);
+        self.failed.remove(key);
+    }
+
+    /// Nothing answered.
+    pub fn failed(&mut self, key: &str, now: std::time::Instant) {
+        self.busy.remove(key);
+        let failures = self.failed.get(key).map(|(n, _)| *n).unwrap_or(0) + 1;
+        self.failed.insert(key.to_string(), (failures, now));
+    }
+}
+
+#[cfg(test)]
+mod dial_set_tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn an_address_is_dialled_once_at_a_time() {
+        let mut set = DialSet::default();
+        let now = Instant::now();
+        assert!(set.begin("100.1.1.1:7979", now));
+        assert!(!set.begin("100.1.1.1:7979", now), "a second dial while the first is running");
+        assert!(set.begin("100.1.1.2:7979", now), "another address is independent");
+        set.linked("100.1.1.1:7979");
+        assert!(set.begin("100.1.1.1:7979", now), "after the link ends it is dialled again at once");
+    }
+
+    #[test]
+    fn an_address_that_does_not_answer_waits_longer_each_time() {
+        let mut set = DialSet::default();
+        let t0 = Instant::now();
+        let key = "100.9.9.9:7979";
+        assert!(set.begin(key, t0));
+        set.failed(key, t0);
+        assert!(!set.begin(key, t0 + Duration::from_secs(29)));
+        assert!(set.begin(key, t0 + Duration::from_secs(30)));
+        set.failed(key, t0 + Duration::from_secs(30));
+        // The second failure doubles it.
+        assert!(!set.begin(key, t0 + Duration::from_secs(30 + 59)));
+        assert!(set.begin(key, t0 + Duration::from_secs(30 + 60)));
+    }
+
+    #[test]
+    fn the_wait_is_capped_and_a_link_clears_it() {
+        let mut set = DialSet::default();
+        let t0 = Instant::now();
+        let key = "100.9.9.9:7979";
+        for _ in 0..20 {
+            assert!(set.begin(key, t0 + Duration::from_secs(100_000)) || true);
+            set.failed(key, t0);
+        }
+        assert_eq!(DialSet::backoff(20), Duration::from_secs(600));
+        assert_eq!(DialSet::backoff(1), Duration::from_secs(30));
+        assert_eq!(DialSet::backoff(2), Duration::from_secs(60));
+        assert_eq!(DialSet::backoff(5), Duration::from_secs(480));
+        // One link, and the slate is clean.
+        assert!(set.begin(key, t0 + Duration::from_secs(10_000)));
+        set.linked(key);
+        assert!(set.begin(key, t0));
+    }
 }
 
 /// Runs one link: handshake, then pump messages until it closes.
@@ -1337,8 +1475,58 @@ fn deliver(app: &AppHandle, envelope: &Envelope) {
 ///
 /// Running continuously rather than only on discovery means a link that drops —
 /// a sleeping laptop, a flaky switch — comes back on its own.
+/// Whether anything accepts a connection on one of `addresses` - asked together,
+/// so an address that swallows the attempt costs the timeout once, not each.
+async fn any_answers(addresses: &[String], port: u16) -> bool {
+    let mut probes = tokio::task::JoinSet::new();
+    for address in addresses {
+        let address = address.clone();
+        probes.spawn(async move {
+            tokio::time::timeout(
+                std::time::Duration::from_millis(1200),
+                tokio::net::TcpStream::connect((address.as_str(), port)),
+            )
+            .await
+            .map(|r| r.is_ok())
+            .unwrap_or(false)
+        });
+    }
+    while let Some(done) = probes.join_next().await {
+        if matches!(done, Ok(true)) {
+            return true;
+        }
+    }
+    false
+}
+
 pub fn reconcile(app: AppHandle, state: AppState, links: Links) {
     tauri::async_runtime::spawn(async move {
+        let dials = Arc::new(Mutex::new(DialSet::default()));
+        // When each tailnet-linked peer was last checked for a way back onto the LAN.
+        let mut probed: HashMap<String, std::time::Instant> = HashMap::new();
+
+        // Starts one dial in its own task, unless that address is being dialled or
+        // has just not answered. The task ends when its link does.
+        let start = {
+            let (app, state, links, dials) = (app.clone(), state.clone(), links.clone(), dials.clone());
+            move |address: String, port: u16| {
+                let key = DialSet::key(&address, port);
+                if !dials.lock().expect("dial set poisoned").begin(&key, std::time::Instant::now()) {
+                    return;
+                }
+                let (app, state, links, dials) = (app.clone(), state.clone(), links.clone(), dials.clone());
+                tauri::async_runtime::spawn(async move {
+                    let (connected, _) = dial_reporting(app, state, links, address, port).await;
+                    let mut set = dials.lock().expect("dial set poisoned");
+                    if connected {
+                        set.linked(&key);
+                    } else {
+                        set.failed(&key, std::time::Instant::now());
+                    }
+                });
+            }
+        };
+
         loop {
             let (peers, port) = state.with(|s| {
                 (
@@ -1347,7 +1535,7 @@ pub fn reconcile(app: AppHandle, state: AppState, links: Links) {
                         // Nobody is signed in there to answer a link; the
                         // library is read over HTTP instead (library.rs).
                         .filter(|p| !p.host_only)
-                        .map(|p| (p.device_id.clone(), p.addresses.clone(), p.port))
+                        .map(|p| (p.device_id.clone(), p.addresses.clone(), p.port, p.local_address.clone()))
                         .collect::<Vec<_>>(),
                     s.net.port,
                 )
@@ -1362,27 +1550,63 @@ pub fn reconcile(app: AppHandle, state: AppState, links: Links) {
              * link to that address is already up, so this costs nothing once
              * it has worked.
              */
+            // Addresses of peers we are already linked to are not dialled again as
+            // saved addresses: the other end may have opened that link, and a second
+            // one to the same device is what the generation guard exists to clean up.
+            let linked: std::collections::HashSet<String> = peers
+                .iter()
+                .filter(|(id, _, _, _)| links.has(id))
+                .flat_map(|(_, addresses, _, _)| addresses.iter().cloned())
+                .collect();
             for up in known_upstreams(&state) {
-                let app = app.clone();
-                let state_c = state.clone();
-                let links_c = links.clone();
-                let _ = dial(app, state_c, links_c, up.address, up.port).await;
+                if !linked.contains(&up.address) {
+                    start(up.address, up.port);
+                }
             }
 
-            for (device_id, addresses, peer_port) in peers {
-                if device_id.is_empty() || links.has(&device_id) {
+            for (device_id, addresses, peer_port, local_address) in peers {
+                if device_id.is_empty() {
                     continue;
                 }
-                // Try each address the peer advertises; one may be on a network
-                // we cannot reach.
-                for address in addresses {
-                    if links.has(&device_id) {
-                        break;
+                let peer_port = peer_port.max(port);
+
+                if links.has(&device_id) {
+                    // Linked over a tailnet while the peer is also on a network we are
+                    // on: go back to that one as soon as it answers, rather than staying
+                    // on the tunnel for good. Probed first - closing a working link to
+                    // try one that may not be there would drop it for nothing.
+                    if is_tailnet_address(&local_address) {
+                        let lan: Vec<String> = addresses
+                            .iter()
+                            .filter(|a| !is_tailnet_address(a) && dialable(a))
+                            .cloned()
+                            .collect();
+                        let due = !lan.is_empty()
+                            && probed
+                                .get(&device_id)
+                                .map_or(true, |at| at.elapsed() >= std::time::Duration::from_secs(20));
+                        if due {
+                            probed.insert(device_id.clone(), std::time::Instant::now());
+                            let links = links.clone();
+                            tauri::async_runtime::spawn(async move {
+                                if any_answers(&lan, peer_port).await {
+                                    // The next pass dials the network first (see prefer_routes).
+                                    links.drop_link(&device_id);
+                                }
+                            });
+                        }
                     }
-                    let app = app.clone();
-                    let state = state.clone();
-                    let links = links.clone();
-                    let _ = dial(app, state, links, address, peer_port.max(port)).await;
+                    continue;
+                }
+
+                // The addresses on a real network first, and a tailnet's only once those
+                // have failed; all of them at once when there is nothing else to prefer.
+                let chosen = {
+                    let set = dials.lock().expect("dial set poisoned");
+                    prefer_routes(addresses, |a| set.has_failed(&DialSet::key(a, peer_port)))
+                };
+                for address in chosen {
+                    start(address, peer_port);
                 }
             }
 
@@ -1437,9 +1661,12 @@ pub fn dialable(address: &str) -> bool {
     };
     match ip {
         IpAddr::V4(v4) => {
-            (v4.is_private() || v4.is_link_local()) && !v4.is_loopback() && !v4.is_broadcast()
+            (v4.is_private() || v4.is_link_local() || is_cgnat(v4))
+                && !v4.is_loopback()
+                && !v4.is_broadcast()
         }
-        // Unique-local and link-local only, by the same argument.
+        // Unique-local and link-local only, by the same argument. Tailscale's
+        // IPv6 range (fd7a:115c:a1e0::/48) is unique-local, so it is in.
         IpAddr::V6(v6) => {
             let seg = v6.segments()[0];
             (seg & 0xfe00 == 0xfc00 || seg & 0xffc0 == 0xfe80) && !v6.is_loopback()
@@ -1447,44 +1674,137 @@ pub fn dialable(address: &str) -> bool {
     }
 }
 
+/// 100.64.0.0/10: carrier-grade NAT space, which is what Tailscale and other
+/// mesh VPNs give every device (and what a phone hotspot hands out).
+///
+/// Not the public internet - it is not routable across it - which is the line
+/// `dialable` exists to hold. `readahead::is_local_network` already treats it
+/// the same way; leaving it out here meant a Tailscale address typed by hand was
+/// dialled but never remembered, so the link was gone at the next restart and
+/// was never passed on to anybody else.
+pub fn is_cgnat(v4: std::net::Ipv4Addr) -> bool {
+    let o = v4.octets();
+    o[0] == 100 && (64..128).contains(&o[1])
+}
+
+/// Whether an address belongs to a tailnet: Tailscale's 100.64/10, or its own
+/// IPv6 range fd7a:115c:a1e0::/48. What tells a link made over somebody's
+/// Tailscale from one made on the same network.
+pub fn is_tailnet_address(address: &str) -> bool {
+    match address.parse::<std::net::IpAddr>() {
+        Ok(std::net::IpAddr::V4(v4)) => is_cgnat(v4),
+        Ok(std::net::IpAddr::V6(v6)) => v6.segments()[..3] == [0xfd7a, 0x115c, 0xa1e0],
+        Err(_) => false,
+    }
+}
+
+/// Which of a peer's addresses to dial.
+///
+/// A device that is on the same network as a peer and also on a tailnet with it
+/// has two ways to reach it, and the tailnet one is the worse: it goes through
+/// the Tailscale tunnel (and often a relay) to reach something a switch away.
+/// So the addresses on a real network go first, and the tailnet ones only when
+/// every one of those has just failed - which is what being away from home
+/// looks like. Dialling them all at once, as this used to, left whichever
+/// connected first as the link, and over a tunnel that was often the tailnet.
+pub fn prefer_routes(addresses: Vec<String>, failed: impl Fn(&str) -> bool) -> Vec<String> {
+    let (tail, local): (Vec<String>, Vec<String>) =
+        addresses.into_iter().partition(|a| is_tailnet_address(a));
+    if local.is_empty() || local.iter().all(|a| failed(a)) {
+        // Nothing else to try, or nothing else worked: every way there is.
+        let mut all = local;
+        all.extend(tail);
+        return all;
+    }
+    local
+}
+
+/// Whether a typed name is something to dial: a machine name or a MagicDNS name.
+///
+/// Only ever for an address somebody typed. A name from another device would let
+/// that device pick a host for every peer to resolve and connect to, which is the
+/// outbound connection this application is not supposed to make - so gossip carries
+/// numbers only (see `announce_upstreams`), and only this function's callers save a name.
+pub fn typed_name_ok(name: &str) -> bool {
+    let name = name.trim().trim_end_matches('.');
+    !name.is_empty()
+        && name.len() <= 253
+        && name.parse::<std::net::IpAddr>().is_err()
+        && name.split('.').all(|label| {
+            !label.is_empty()
+                && label.len() <= 63
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+        })
+}
+
 /// Writes an address down so it survives a restart.
 pub fn remember_upstream(state: &AppState, address: &str, port: u16) -> bool {
     if !dialable(address) {
         return false;
     }
+    insert_upstream(state, address, port, false)
+}
+
+/// Writes down something a person typed: an address or, for a tailnet, a name.
+///
+/// A number goes through `remember_upstream`, and is passed on. A name is kept
+/// for this device only (`manual`), and never gossiped.
+pub fn remember_typed(state: &AppState, address: &str, port: u16) -> bool {
+    let address = address.trim().trim_end_matches('.');
+    if address.parse::<std::net::IpAddr>().is_ok() {
+        return remember_upstream(state, address, port);
+    }
+    typed_name_ok(address) && insert_upstream(state, address, port, true)
+}
+
+fn insert_upstream(state: &AppState, address: &str, port: u16, manual: bool) -> bool {
     state.with(|s| {
         let Some(db) = s.db.as_ref() else {
             return false;
         };
         db.execute(
-            "INSERT INTO upstream_peers (address, port, learned_at) VALUES (?1, ?2, ?3)
+            "INSERT INTO upstream_peers (address, port, learned_at, manual) VALUES (?1, ?2, ?3, ?4)
              ON CONFLICT(address, port) DO NOTHING",
-            rusqlite::params![address, port, crate::model::now_ms() as i64],
+            rusqlite::params![address, port, crate::model::now_ms() as i64, manual as i64],
         )
         .map(|changed| changed > 0)
         .unwrap_or(false)
     })
 }
 
-/// Every address this device has been told about.
+/// Every address this device has dialled or been told about: numbers that pass
+/// `dialable`, and names somebody typed here.
 pub fn known_upstreams(state: &AppState) -> Vec<Upstream> {
     state.with(|s| {
         let Some(db) = s.db.as_ref() else {
             return Vec::new();
         };
-        let Ok(mut q) = db.prepare("SELECT address, port FROM upstream_peers") else {
+        let Ok(mut q) = db.prepare("SELECT address, port, manual FROM upstream_peers") else {
             return Vec::new();
         };
         let Ok(rows) = q.query_map([], |r| {
-            Ok(Upstream {
-                address: r.get::<_, String>(0)?,
-                port: r.get::<_, i64>(1)? as u16,
-            })
+            Ok((
+                Upstream {
+                    address: r.get::<_, String>(0)?,
+                    port: r.get::<_, i64>(1)? as u16,
+                },
+                r.get::<_, i64>(2).unwrap_or(0) != 0,
+            ))
         }) else {
             return Vec::new();
         };
-        rows.flatten().filter(|u| dialable(&u.address)).collect()
+        rows.flatten()
+            .filter(|(u, manual)| dialable(&u.address) || (*manual && typed_name_ok(&u.address)))
+            .map(|(u, _)| u)
+            .collect()
     })
+}
+
+/// The ones that are safe to tell other devices: numbers only.
+pub fn shareable_upstreams(state: &AppState) -> Vec<Upstream> {
+    known_upstreams(state).into_iter().filter(|u| dialable(&u.address)).collect()
 }
 
 /// Forgets one, for when a network is gone for good.
@@ -1535,6 +1855,100 @@ mod upstream_tests {
     fn loopback_and_broadcast_are_refused() {
         assert!(!dialable("127.0.0.1"));
         assert!(!dialable("255.255.255.255"));
+    }
+
+    #[test]
+    fn a_tailscale_address_is_dialled_and_the_edges_of_its_range_are_exact() {
+        // 100.64.0.0/10 is 100.64.0.0 - 100.127.255.255, and nothing either side of it.
+        assert!(dialable("100.102.12.107"));
+        assert!(dialable("100.64.0.0"));
+        assert!(dialable("100.127.255.255"));
+        assert!(!dialable("100.63.255.255"));
+        assert!(!dialable("100.128.0.1"));
+        // Tailscale's IPv6 range is unique-local.
+        assert!(dialable("fd7a:115c:a1e0::f931:c6c"));
+        // And still never the internet.
+        assert!(!dialable("2606:4700::1111"));
+    }
+
+    #[test]
+    fn a_typed_name_must_be_a_name() {
+        assert!(typed_name_ok("mikael-pc"));
+        assert!(typed_name_ok("mikael-pc.tail5e5ef3.ts.net"));
+        assert!(typed_name_ok("mikael-pc.tail5e5ef3.ts.net."));
+        assert!(typed_name_ok("NAS"));
+        // An address is not a name; it goes through `dialable`.
+        assert!(!typed_name_ok("192.168.1.5"));
+        assert!(!typed_name_ok(""));
+        assert!(!typed_name_ok("   "));
+        // Nothing that could be more than a host name.
+        assert!(!typed_name_ok("a b"));
+        assert!(!typed_name_ok("host/path"));
+        assert!(!typed_name_ok("host:7979"));
+        assert!(!typed_name_ok("-leading.example"));
+        assert!(!typed_name_ok("trailing-.example"));
+        assert!(!typed_name_ok("a..b"));
+        assert!(!typed_name_ok(&"a".repeat(64)));
+        // 253 is the limit on the whole name: four 60-letter labels fit, five do not.
+        assert!(typed_name_ok(&format!("{}.{}.{}.{}", "a".repeat(60), "b".repeat(60), "c".repeat(60), "d".repeat(60))));
+        assert!(!typed_name_ok(&format!(
+            "{}.{}.{}.{}.{}",
+            "a".repeat(60),
+            "b".repeat(60),
+            "c".repeat(60),
+            "d".repeat(60),
+            "e".repeat(60)
+        )));
+    }
+
+    fn with_db() -> AppState {
+        let state = AppState::new();
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        crate::db::migrate(&conn).unwrap();
+        state.with(|s| s.db = Some(conn));
+        state
+    }
+
+    #[test]
+    fn a_typed_name_is_kept_here_and_never_passed_on() {
+        let state = with_db();
+        assert!(remember_typed(&state, "mikael-pc.tail5e5ef3.ts.net", 7979));
+        assert!(remember_typed(&state, "100.102.12.107", 7979));
+        let all: Vec<String> = known_upstreams(&state).into_iter().map(|u| u.address).collect();
+        assert!(all.contains(&"mikael-pc.tail5e5ef3.ts.net".to_string()));
+        assert!(all.contains(&"100.102.12.107".to_string()));
+        // Gossip carries numbers only.
+        let told: Vec<String> = shareable_upstreams(&state).into_iter().map(|u| u.address).collect();
+        assert_eq!(told, vec!["100.102.12.107".to_string()]);
+    }
+
+    #[test]
+    fn a_name_from_gossip_is_refused_and_a_public_number_is_not_kept() {
+        let state = with_db();
+        // The path another device's message takes.
+        assert!(!remember_upstream(&state, "evil.example.com", 7979));
+        assert!(!remember_upstream(&state, "8.8.8.8", 7979));
+        // A typed public number is refused too.
+        assert!(!remember_typed(&state, "8.8.8.8", 7979));
+        assert!(known_upstreams(&state).is_empty());
+    }
+
+    #[test]
+    fn a_database_from_before_the_column_still_loads() {
+        // The table as it was written by earlier builds, without `manual`.
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute(
+            "CREATE TABLE upstream_peers (address TEXT NOT NULL, port INTEGER NOT NULL, learned_at INTEGER NOT NULL, PRIMARY KEY (address, port))",
+            [],
+        )
+        .unwrap();
+        conn.execute("INSERT INTO upstream_peers VALUES ('192.168.67.1', 7979, 1)", []).unwrap();
+        crate::db::migrate(&conn).unwrap();
+        let state = AppState::new();
+        state.with(|s| s.db = Some(conn));
+        let all = known_upstreams(&state);
+        assert_eq!(all.len(), 1);
+        assert_eq!(all[0].address, "192.168.67.1");
     }
 }
 
@@ -1995,5 +2409,50 @@ mod pairing_tests {
         let (_pc, phone) = two();
         assert!(!match_pair_result(&phone, "pc", &json!({ "accepted": false, "companion": true })));
         assert!(!phone.with(|s| s.trusted.contains("pc")));
+    }
+}
+
+#[cfg(test)]
+mod route_tests {
+    use super::*;
+
+    fn v(a: &[&str]) -> Vec<String> {
+        a.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn tailnet_addresses_are_told_from_network_ones() {
+        assert!(is_tailnet_address("100.102.12.107"));
+        assert!(is_tailnet_address("100.64.0.1"));
+        assert!(is_tailnet_address("fd7a:115c:a1e0::f931:c6c"));
+        assert!(!is_tailnet_address("192.168.100.67"));
+        assert!(!is_tailnet_address("100.128.0.1"));
+        assert!(!is_tailnet_address("fd12:3456::1"));
+        assert!(!is_tailnet_address("mikael-pc"));
+    }
+
+    #[test]
+    fn the_network_is_tried_before_the_tailnet() {
+        let both = v(&["100.102.12.107", "192.168.100.67"]);
+        assert_eq!(prefer_routes(both, |_| false), v(&["192.168.100.67"]));
+    }
+
+    #[test]
+    fn the_tailnet_is_used_once_the_network_has_failed() {
+        let both = v(&["100.102.12.107", "192.168.100.67"]);
+        let tried = prefer_routes(both, |a| a == "192.168.100.67");
+        assert_eq!(tried, v(&["192.168.100.67", "100.102.12.107"]));
+    }
+
+    #[test]
+    fn one_failed_network_address_does_not_give_up_on_another() {
+        let three = v(&["100.100.2.3", "10.0.0.5", "192.168.1.5"]);
+        assert_eq!(prefer_routes(three, |a| a == "10.0.0.5"), v(&["10.0.0.5", "192.168.1.5"]));
+    }
+
+    #[test]
+    fn a_peer_known_only_by_its_tailnet_address_is_dialled_by_it() {
+        assert_eq!(prefer_routes(v(&["100.102.12.107"]), |_| false), v(&["100.102.12.107"]));
+        assert!(prefer_routes(Vec::new(), |_| false).is_empty());
     }
 }

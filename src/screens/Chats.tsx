@@ -56,6 +56,7 @@ import {
   mimeKind,
   whenLabel,
   relativeTime,
+  isRemote,
 } from '../lib/utils';
 import type { Message, Room } from '../lib/types';
 
@@ -376,6 +377,7 @@ function RoomList({
                         emoji={dmPeer?.emoji}
                         src={dmPeer?.avatar}
                         size={44}
+                        remote={isRemote(dmPeer)}
                       />
                     ) : (
                       <span
@@ -649,6 +651,7 @@ function RoomHeader({
           emoji={dmPeer?.emoji}
           src={dmPeer?.avatar}
           size={34}
+          remote={isRemote(dmPeer)}
         />
       ) : (
         <span className="h-[34px] w-[34px] shrink-0 rounded-full grid place-items-center bg-raised border border-edge text-dim">
@@ -1082,6 +1085,7 @@ function MembersModal({
                 emoji={p?.emoji}
                 size={26}
                 status={p?.status ?? 'offline'}
+                remote={isRemote(p)}
               />
               <span className="text-xs flex-1 truncate">{p?.name ?? 'Offline peer'}</span>
               {p ? (

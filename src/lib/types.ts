@@ -309,6 +309,23 @@ export interface UpstreamInfo {
   wans: WanLink[];
 }
 
+/** What the Tailscale app on this computer says about the tailnet. */
+export interface TailscaleDevice {
+  name: string;
+  dnsName: string;
+  os: string;
+  address: string;
+  online: boolean;
+  /** Answered on LANTern's port, or is linked already. */
+  lantern: boolean;
+}
+export interface TailscaleSummary {
+  installed: boolean;
+  running: boolean;
+  find: boolean;
+  devices: TailscaleDevice[];
+}
+
 export interface NetInfo {
   ip: string;
   subnet: string;

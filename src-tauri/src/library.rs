@@ -119,14 +119,32 @@ async fn first_to_answer(addresses: Vec<String>, port: u16) -> Option<String> {
         });
     }
 
-    while let Some(finished) = probes.join_next().await {
+    // A tailnet address that answers first is held for a moment in case a network
+    // one is about to: both reach the same server, but the tailnet one goes through
+    // a tunnel to a machine that may be a switch away. A quarter of a second is
+    // longer than any LAN answer and shorter than anyone notices.
+    let mut tunnel: Option<String> = None;
+    loop {
+        let next = match &tunnel {
+            None => probes.join_next().await,
+            Some(_) => match tokio::time::timeout(std::time::Duration::from_millis(250), probes.join_next()).await {
+                Ok(next) => next,
+                Err(_) => break,
+            },
+        };
+        let Some(finished) = next else { break };
         if let Ok(Some(address)) = finished {
+            if crate::signaling::is_tailnet_address(&address) {
+                tunnel.get_or_insert(address);
+                continue;
+            }
             // Nothing the others could say now matters.
             probes.abort_all();
             return Some(address);
         }
     }
-    None
+    probes.abort_all();
+    tunnel
 }
 
 /// Everything a peer is publishing, media and plain folders alike.

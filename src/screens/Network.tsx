@@ -42,11 +42,11 @@ import {
   Tooltip,
 } from '../components/ui';
 import { ScreenHeader } from '../components/ScreenHeader';
-import { api } from '../lib/bridge';
+import { api, on } from '../lib/bridge';
 import { useStore } from '../lib/store';
 import { validatePhrase } from '../lib/phrase';
-import { cn, formatBytes, osGlyph, relativeTime } from '../lib/utils';
-import type { ConnLayer, DiagStep, NetInfo, PortMapping } from '../lib/types';
+import { cn, formatBytes, isRemote, osGlyph, relativeTime } from '../lib/utils';
+import type { ConnLayer, DiagStep, NetInfo, PortMapping, TailscaleSummary } from '../lib/types';
 import { copyText } from '../lib/clipboard';
 
 export function Network() {
@@ -102,6 +102,7 @@ export function Network() {
         <MyNetworkCard onFirewall={() => setFirewallOpen(true)} />
         <MyDevices />
         <WakeThisPc />
+        <TailscaleCard />
         <UpstreamCard />
 
         <section>
@@ -276,6 +277,73 @@ function Field({ label, value, mono }: { label: string; value: string; mono?: bo
       <div className="label mb-1">{label}</div>
       <div className={`text-xs text-txt ${mono ? 'font-mono' : ''}`}>{value}</div>
     </div>
+  );
+}
+
+/* ------------------------------------------------------------ Tailscale */
+
+/**
+ * Devices on the user's tailnet, read from the Tailscale app on this computer.
+ * mDNS never crosses a tailnet, so without this a phone away from home is not
+ * found even though the two can reach each other. Nothing here talks to Tailscale's
+ * servers: the Tailscale app is asked, on this machine, what it already knows.
+ */
+function TailscaleCard() {
+  const [t, setT] = React.useState<TailscaleSummary | null>(null);
+  const [busy, setBusy] = React.useState(false);
+
+  React.useEffect(() => {
+    let live = true;
+    void api.tailscale.status().then((s) => live && setT(s));
+    const off = on('tailscale:changed', (s) => live && setT(s as TailscaleSummary));
+    return () => {
+      live = false;
+      off();
+    };
+  }, []);
+
+  // Not installed (and on a phone, where it cannot be read): nothing to say.
+  if (!t || (!t.installed && t.devices.length === 0)) return null;
+
+  const toggle = async (v: boolean) => {
+    setBusy(true);
+    try {
+      setT(await api.tailscale.setFind(v));
+    } finally {
+      setBusy(false);
+    }
+  };
+  const found = t.devices.filter((d) => d.lantern).length;
+
+  return (
+    <section className="panel p-4">
+      <SectionTitle
+        right={
+          <Toggle checked={t.find} onChange={(v) => void toggle(v)} disabled={busy} />
+        }
+      >
+        Tailscale
+      </SectionTitle>
+      <p className="text-xs text-dim mb-3">
+        {!t.running
+          ? 'Tailscale is not connected on this computer.'
+          : !t.find
+            ? 'Looking is off. Devices on your tailnet can still be added by address or name.'
+            : `${t.devices.length} on your tailnet, ${found} running LANTern. Those that do are linked automatically.`}
+      </p>
+      {t.running && t.devices.length > 0 && (
+        <ul className="divide-y divide-edge">
+          {t.devices.map((d) => (
+            <li key={d.address} className="flex items-center gap-3 py-1.5 text-xs">
+              <span className={`w-1.5 h-1.5 rounded-full ${d.online ? 'bg-ok' : 'bg-dim'}`} />
+              <span className="flex-1 truncate">{d.name}</span>
+              <span className="font-mono text-dim">{d.address}</span>
+              {d.lantern ? <Badge tone="gold">LANTern</Badge> : null}
+            </li>
+          ))}
+        </ul>
+      )}
+    </section>
   );
 }
 
@@ -540,7 +608,7 @@ function UpstreamCard() {
                 key={p.id}
                 className="flex items-center gap-2 p-2 rounded-input bg-raised border border-edge"
               >
-                <Avatar name={p.name} color={p.color} emoji={p.emoji} src={p.avatar} size={26} />
+                <Avatar name={p.name} color={p.color} emoji={p.emoji} src={p.avatar} size={26} remote={isRemote(p)} />
                 <div className="min-w-0 flex-1">
                   <div className="flex items-center gap-1.5 min-w-0">
                     <span className="text-xs truncate">{p.name}</span>
@@ -791,7 +859,7 @@ function PeerConnCard({ peerId, onDiagnose }: { peerId: string; onDiagnose: () =
   return (
     <div className="panel p-3">
       <div className="flex items-center gap-2.5">
-        <Avatar name={peer.name} color={peer.color} emoji={peer.emoji} src={peer.avatar} size={32} />
+        <Avatar name={peer.name} color={peer.color} emoji={peer.emoji} src={peer.avatar} size={32} remote={isRemote(peer)} />
         <div className="min-w-0 flex-1">
           <div className="flex items-center gap-1.5">
             <span className="text-sm font-medium truncate">{peer.name}</span>
@@ -804,6 +872,11 @@ function PeerConnCard({ peerId, onDiagnose }: { peerId: string; onDiagnose: () =
         </div>
         <div className="flex flex-col items-end gap-1 shrink-0">
           <ConnBadge layer={peer.layer} />
+            {isRemote(peer) && (
+              <Tooltip content="This link goes over your Tailscale network, not a network you are both on.">
+                <Badge tone="neutral">Tailscale</Badge>
+              </Tooltip>
+            )}
           <ScopeBadge scope={peer.scope} />
         </div>
       </div>
@@ -1166,7 +1239,10 @@ function AddPeerModal({ open, onClose }: { open: boolean; onClose: () => void })
   const toast = useStore((s) => s.toast);
 
   const check = validatePhrase(phrase);
-  const ipValid = /^(\d{1,3}\.){3}\d{1,3}$/.test(ip.trim());
+  // A name is accepted too (a MagicDNS name such as mikael-pc). The native side checks it again.
+  const ipValid =
+    /^(\d{1,3}\.){3}\d{1,3}$/.test(ip.trim()) ||
+    /^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)*$/i.test(ip.trim());
 
   const connectAddress = async () => {
     setBusy(true);
@@ -1230,11 +1306,11 @@ function AddPeerModal({ open, onClose }: { open: boolean; onClose: () => void })
           </p>
           <div className="flex gap-2">
             <div className="flex-1 space-y-1.5">
-              <label className="label">IP address</label>
+              <label className="label">IP address or name</label>
               <Input
                 value={ip}
                 onChange={(e) => setIp(e.target.value)}
-                placeholder="192.168.1.42"
+                placeholder="192.168.1.42 or mikael-pc"
                 className="font-mono"
               />
             </div>

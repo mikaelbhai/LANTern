@@ -403,6 +403,11 @@ export async function handle(cmd: string, args: any): Promise<any> {
     case 'battery_request_unrestricted':
       return null;
 
+    case 'tailscale_status':
+      return { installed: false, running: false, find: true, devices: [] };
+    case 'tailscale_set_find':
+      return { installed: false, running: false, find: !!args.on, devices: [] };
+
     case 'net_add_manual_peer': {
       const p = makePeer({
         name: `${args.ip}`,

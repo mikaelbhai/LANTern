@@ -340,6 +340,8 @@ pub fn boot(app: AppHandle, state: AppState) {
             }
         });
         signaling::reconcile(app.clone(), (*state).clone(), links);
+        // Devices on the user's tailnet, read from the Tailscale app on this computer.
+        crate::tailscale::watch(app.clone(), (*state).clone());
 
         // The net under pushing: every few minutes, ask each paired device what
         // it has, in case a push was lost or the link was down when it was sent.
@@ -681,7 +683,10 @@ pub fn net_add_manual_peer(
      *
      * Private addresses only — see `dialable` in signaling.rs.
      */
-    if crate::signaling::remember_upstream(&state, &peer.ip, peer.port) {
+    // `remember_typed` rather than `remember_upstream`: what was typed may be a
+    // name (a MagicDNS name on a tailnet), which this device keeps and does not
+    // pass on, and a Tailscale address, which it does.
+    if crate::signaling::remember_typed(&state, &peer.ip, peer.port) {
         crate::signaling::announce_upstreams(&state);
     }
 
@@ -3364,6 +3369,20 @@ pub fn mirror_signal(
             payload,
         },
     )
+}
+
+/// What the Tailscale app on this computer says about the tailnet, and which of its
+/// devices run LANTern. Looked at once a minute; this answers from the last look.
+#[tauri::command]
+pub fn tailscale_status() -> crate::tailscale::Summary {
+    crate::tailscale::summary()
+}
+
+/// Turns the automatic search of the tailnet on or off, and looks again at once.
+#[tauri::command]
+pub async fn tailscale_set_find(state: State<'_, AppState>, on: bool) -> Result<crate::tailscale::Summary, String> {
+    crate::tailscale::set_find_enabled(&state, on);
+    Ok(crate::tailscale::look(&state).await)
 }
 
 /* -------------------------------------------------------------- hosting */

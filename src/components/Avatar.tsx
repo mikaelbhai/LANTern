@@ -22,6 +22,7 @@ export function Avatar({
   src,
   icon,
   muted,
+  remote,
 }: {
   name: string;
   color?: string;
@@ -37,6 +38,8 @@ export function Avatar({
   icon?: React.ReactNode;
   /** Neutral fill: asleep, or a row that stands for nobody in particular. */
   muted?: boolean;
+  /** Reached over a tailnet rather than a network both are on. */
+  remote?: boolean;
 }) {
   const fontSize = Math.round(size * 0.38);
   // A solid disc with the fill carrying the colour, not a tinted outline
@@ -89,6 +92,7 @@ export function Avatar({
           (icon || emoji || initials(name))
         )}
       </span>
+      {remote && <RemoteMark size={size} />}
       {status && (
         <span
           className="absolute -bottom-0.5 -right-0.5 rounded-full border-2"
@@ -100,6 +104,47 @@ export function Avatar({
           }}
         />
       )}
+    </span>
+  );
+}
+
+/**
+ * The mark for a device reached over a tailnet: Tailscale's own nine dots, three
+ * by three with the outer ones dimmed, small enough to sit on the corner of an
+ * avatar. It says "not on this network" at a glance, which a status dot cannot.
+ */
+export function RemoteMark({ size = 32, className }: { size?: number; className?: string }) {
+  const box = Math.max(12, Math.round(size * 0.42));
+  const dots = [
+    [0, 1, 0],
+    [1, 1, 1],
+    [0, 1, 0],
+  ];
+  return (
+    <span
+      title="Connected over Tailscale"
+      className={cn('absolute -top-1 -right-1 grid place-items-center rounded-full border-2', className)}
+      style={{
+        width: box,
+        height: box,
+        background: 'rgb(var(--c-raised))',
+        borderColor: 'rgb(var(--c-surface))',
+      }}
+    >
+      <svg viewBox="0 0 9 9" width={box * 0.7} height={box * 0.7} aria-hidden>
+        {dots.flatMap((row, y) =>
+          row.map((on, x) => (
+            <circle
+              key={`${x}${y}`}
+              cx={x * 3 + 1.5}
+              cy={y * 3 + 1.5}
+              r={1.05}
+              fill="rgb(var(--c-txt))"
+              opacity={on ? 1 : 0.3}
+            />
+          )),
+        )}
+      </svg>
     </span>
   );
 }

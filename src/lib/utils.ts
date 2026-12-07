@@ -166,6 +166,28 @@ export function mimeKind(mime: string, name = ''): 'image' | 'video' | 'audio' |
   return 'file';
 }
 
+/** An address on a tailnet: Tailscale's 100.64.0.0/10, or its IPv6 range fd7a:115c:a1e0::/48. */
+export function isTailnetAddress(address?: string | null): boolean {
+  if (!address) return false;
+  const v4 = address.match(/^100.(d{1,3}).d{1,3}.d{1,3}$/);
+  if (v4) return Number(v4[1]) >= 64 && Number(v4[1]) <= 127;
+  return address.toLowerCase().startsWith('fd7a:115c:a1e0:');
+}
+
+/**
+ * Whether the link to a peer goes over a tailnet rather than a network both are on.
+ *
+ * The address this device reaches them from says it plainly: a 100.x one is the
+ * tunnel's. With no live link to read that from, a peer known only by tailnet
+ * addresses is remote all the same.
+ */
+export function isRemote(peer?: { localAddress?: string; ip?: string; addresses?: string[] } | null): boolean {
+  if (!peer) return false;
+  if (peer.localAddress) return isTailnetAddress(peer.localAddress);
+  const known = peer.addresses?.length ? peer.addresses : peer.ip ? [peer.ip] : [];
+  return known.length > 0 && known.every(isTailnetAddress);
+}
+
 export function osLabel(os: string): string {
   return (
     { windows: 'Windows', linux: 'Linux', macos: 'macOS', android: 'Android' }[os] ??

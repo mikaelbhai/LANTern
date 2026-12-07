@@ -13,6 +13,7 @@ import type {
   MediaItem,
   MirrorPayload,
   NetInfo,
+  TailscaleSummary,
   Peer,
   PortMapping,
   Share,
@@ -238,6 +239,11 @@ export const api = {
     /** One operation on a machine that accepted this key. The machine decides. */
     call: <T = unknown>(peerId: string, op: string, args: unknown = {}) =>
       call<T>('admin_call', { peerId, op, args }),
+  },
+  tailscale: {
+    /** The last look at the tailnet, read from the Tailscale app on this computer. */
+    status: () => call<TailscaleSummary>('tailscale_status'),
+    setFind: (on: boolean) => call<TailscaleSummary>('tailscale_set_find', { on }),
   },
   net: {
     info: () => call<NetInfo>('net_info'),

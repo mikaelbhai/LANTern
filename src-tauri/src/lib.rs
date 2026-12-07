@@ -53,6 +53,7 @@ mod signaling;
 pub mod state;
 mod transfers;
 mod stun;
+mod tailscale;
 #[cfg(desktop)]
 mod hud;
 #[cfg(desktop)]
@@ -210,6 +211,8 @@ pub fn run() {
             commands::chat_react,
             commands::call_signal,
             commands::mirror_signal,
+            commands::tailscale_status,
+            commands::tailscale_set_find,
             commands::files_offer,
             commands::files_accept,
             commands::media_sync_start,

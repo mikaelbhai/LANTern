@@ -26,7 +26,7 @@ import { Deal } from './games/Deal';
 import { Uno } from './games/Uno';
 import { api } from '../lib/bridge';
 import { useStore, useSeatId } from '../lib/store';
-import { cn } from '../lib/utils';
+import { cn, isRemote } from '../lib/utils';
 import { GAME_NAMES } from '../lib/games';
 import { standings } from '../lib/scores';
 import type { GameKind, Peer } from '../lib/types';
@@ -644,6 +644,7 @@ function Lobby({ onChallenge }: { onChallenge: (peerId: string) => void }) {
                       src={p.avatar}
                       size={26}
                       status={p.status}
+                      remote={isRemote(p)}
                     />
                     <div className="min-w-0 flex-1">
                       <div className="text-xs truncate">{p.name}</div>
@@ -724,7 +725,7 @@ function ChallengeModal({
                 'border-edge bg-raised hover:border-gold/50 hover:bg-gold/5',
               )}
             >
-              <Avatar name={p.name} color={p.color} emoji={p.emoji} src={p.avatar} size={30} status={p.status} />
+              <Avatar name={p.name} color={p.color} emoji={p.emoji} src={p.avatar} size={30} status={p.status} remote={isRemote(p)} />
               <div className="min-w-0 flex-1 text-left">
                 <div className="text-xs font-medium truncate">{p.name}</div>
                 <div className="text-2xs text-muted">

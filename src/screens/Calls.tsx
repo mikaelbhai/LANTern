@@ -12,7 +12,7 @@ import { Avatar } from '../components/Avatar';
 import { ScreenHeader } from '../components/ScreenHeader';
 import { Badge, Button, Empty, IconButton, Modal, SectionTitle } from '../components/ui';
 import { useStore } from '../lib/store';
-import { cn, exactTime, formatDuration, relativeTime } from '../lib/utils';
+import { cn, exactTime, formatDuration, relativeTime, isRemote } from '../lib/utils';
 import { useNow } from '../lib/hooks';
 import { RemoteControl } from '../components/RemoteControl';
 import { WakeList } from '../components/WakeList';
@@ -76,6 +76,7 @@ export function Calls() {
                     src={p.avatar}
                     size={28}
                     status={p.status}
+                    remote={isRemote(p)}
                   />
                   <span className="text-xs truncate flex-1">{p.name}</span>
                   <div className="flex gap-0.5 opacity-0 group-hover:opacity-100 transition-opacity">

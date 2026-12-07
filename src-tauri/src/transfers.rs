@@ -149,11 +149,20 @@ pub fn offer(
     via_chat: bool,
 ) -> Vec<Transfer> {
     let (links, me, host_port, my_ip) = state.with(|s| {
+        // The address of ours that this peer reaches us on, as the link itself saw
+        // it, and not the machine's LAN address: a peer across a tailnet cannot use
+        // that one, and the offer used to carry it to everybody.
+        let reaching = s
+            .peers
+            .values()
+            .find(|p| p.device_id == peer_id || p.id == peer_id)
+            .map(|p| p.local_address.clone())
+            .unwrap_or_default();
         (
             s.links.clone(),
             s.device_id.clone(),
             s.net.host_port,
-            s.net.ip.clone(),
+            offer_address(&reaching, &s.net.ip),
         )
     });
 
@@ -231,7 +240,7 @@ pub fn offer(
                         name,
                         size,
                         mime,
-                        url: format!("http://{my_ip}:{host_port}/transfer/{token}"),
+                        url: format!("http://{}:{host_port}/transfer/{token}", url_host(&my_ip)),
                         bundle_id: bundle_id.clone(),
                         via_chat,
                     }
@@ -253,6 +262,36 @@ pub fn offer(
     }
 
     created
+}
+
+/// The address to put in an offer: the one this peer reaches us on, if the link
+/// told us, else the machine's own.
+pub(crate) fn offer_address(reaching: &str, machine: &str) -> String {
+    if reaching.trim().is_empty() { machine.to_string() } else { reaching.to_string() }
+}
+
+/// An address as it goes in a URL: an IPv6 one needs its brackets.
+pub(crate) fn url_host(host: &str) -> String {
+    if host.contains(':') && !host.starts_with('[') { format!("[{host}]") } else { host.to_string() }
+}
+
+/// The same URL with another host (the port, path and query kept).
+pub(crate) fn swap_host(url: &str, host: &str) -> Option<String> {
+    let rest = url.strip_prefix("http://")?;
+    let (authority, tail) = match rest.find('/') {
+        Some(at) => rest.split_at(at),
+        None => (rest, ""),
+    };
+    // The port follows the last colon outside any brackets.
+    let port = authority
+        .rsplit_once(':')
+        .filter(|(_, p)| !p.is_empty() && p.chars().all(|c| c.is_ascii_digit()))
+        .map(|(_, p)| p);
+    let host = url_host(host);
+    Some(match port {
+        Some(p) => format!("http://{host}:{p}{tail}"),
+        None => format!("http://{host}{tail}"),
+    })
 }
 
 /// Records a peer's offer so the UI has something to accept.
@@ -323,15 +362,26 @@ pub fn apply_control(app: &AppHandle, state: &AppState, control: FileControl) {
 /// byte. Progress is emitted as it goes so the UI has something to show on a
 /// slow link.
 pub async fn accept(app: AppHandle, state: AppState, transfer_id: String) {
-    let url = state.with(|s| {
-        s.transfers
-            .iter()
-            .find(|t| t.id == transfer_id)
-            .and_then(|t| t.url.clone())
+    let (url, peer_id) = state.with(|s| {
+        let t = s.transfers.iter().find(|t| t.id == transfer_id);
+        (t.and_then(|t| t.url.clone()), t.map(|t| t.peer_id.clone()).unwrap_or_default())
     });
     let Some(url) = url else {
         eprintln!("transfer {transfer_id}: no source url on file");
         return;
+    };
+    // The offer says where the sender thinks it can be reached, and that is its
+    // own LAN address - which a device on another network (across a tailnet, say)
+    // cannot use. An older sender still writes that into every offer. So the host
+    // is swapped for whichever of the sender's addresses actually answers from here;
+    // the same file server is behind all of them. If none answers, the URL is left
+    // as it came and the attempt fails the way it always did.
+    let url = match (!peer_id.is_empty()).then(|| crate::library::reachable_address(&state, &peer_id)) {
+        Some(probe) => match probe.await {
+            Some((host, _)) => swap_host(&url, &host).unwrap_or(url),
+            None => url,
+        },
+        None => url,
     };
     // Where the person receiving it said to put it. `accept` carries the
     // choice through: a folder chosen for this transfer, the one set in
@@ -2030,5 +2080,56 @@ mod sync_control_tests {
         assert!(!dir.join("c.mkv.part").exists());
         assert!(dir.join("Shows/b.mkv").exists(), "a finished copy must survive the sweep");
         let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+#[cfg(test)]
+mod reachable_offer_tests {
+    use super::*;
+
+    #[test]
+    fn an_offer_names_the_address_this_peer_reaches_us_on() {
+        // Linked over a tailnet: the peer cannot use the LAN address.
+        assert_eq!(offer_address("100.102.12.107", "192.168.100.67"), "100.102.12.107");
+        // Nothing learned from the link yet: the machine's own, as before.
+        assert_eq!(offer_address("", "192.168.100.67"), "192.168.100.67");
+        assert_eq!(offer_address("  ", "192.168.100.67"), "192.168.100.67");
+    }
+
+    #[test]
+    fn the_host_is_swapped_and_everything_else_kept() {
+        assert_eq!(
+            swap_host("http://192.168.100.67:7981/transfer/abc123", "100.102.12.107").unwrap(),
+            "http://100.102.12.107:7981/transfer/abc123"
+        );
+        assert_eq!(
+            swap_host("http://192.168.1.5:7981/transfer/t?x=1&y=2", "100.9.9.9").unwrap(),
+            "http://100.9.9.9:7981/transfer/t?x=1&y=2"
+        );
+        // No port, no path.
+        assert_eq!(swap_host("http://10.0.0.2", "100.9.9.9").unwrap(), "http://100.9.9.9");
+    }
+
+    #[test]
+    fn an_ipv6_host_is_bracketed_in_and_out() {
+        assert_eq!(url_host("fd7a:115c:a1e0::f931:c6c"), "[fd7a:115c:a1e0::f931:c6c]");
+        assert_eq!(url_host("[::1]"), "[::1]");
+        assert_eq!(url_host("100.1.2.3"), "100.1.2.3");
+        assert_eq!(
+            swap_host("http://192.168.1.5:7981/transfer/t", "fd7a:115c:a1e0::bb31:902f").unwrap(),
+            "http://[fd7a:115c:a1e0::bb31:902f]:7981/transfer/t"
+        );
+        // An offer that already names an IPv6 host keeps its port when it is swapped.
+        assert_eq!(
+            swap_host("http://[fd7a:115c:a1e0::1]:7981/transfer/t", "100.9.9.9").unwrap(),
+            "http://100.9.9.9:7981/transfer/t"
+        );
+    }
+
+    #[test]
+    fn only_a_plain_http_offer_is_rewritten() {
+        assert!(swap_host("https://example.com/x", "100.9.9.9").is_none());
+        assert!(swap_host("ftp://10.0.0.1/x", "100.9.9.9").is_none());
+        assert!(swap_host("not a url", "100.9.9.9").is_none());
     }
 }
