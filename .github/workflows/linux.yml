@@ -65,17 +65,6 @@ jobs:
           cargo build --release -p lantern-host
           cp target/release/lantern-host binaries/lantern-host
 
-      # Temporary: the macOS build fails the same way (EISDIR in lantern's build
-      # script), so find which path it is rather than guess.
-      - name: Where EISDIR happens
-        if: failure()
-        run: |
-          ls -la src-tauri/binaries src-tauri/target/release | head -30
-          sudo apt-get install -y strace >/dev/null
-          cd src-tauri
-          strace -f -e trace=file -s 300 -o /tmp/s.txt cargo build --release -p lantern-host || true
-          grep -B4 EISDIR /tmp/s.txt | cut -c1-400 | head -40
-
       - name: Build
         run: npx tauri build --bundles deb,appimage
         env:

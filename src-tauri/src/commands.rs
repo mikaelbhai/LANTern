@@ -2072,8 +2072,15 @@ fn host_binary(app: &AppHandle) -> Option<std::path::PathBuf> {
         }
     }
 
-    let resource = app.path().resource_dir().ok()?.join(name);
-    resource.exists().then_some(resource)
+    // Under host/ outside Windows. As a bare `lantern-host` the resource was
+    // copied to target/release/build/lantern-host, which is the directory cargo
+    // keeps for the lantern-host package's build script (host/build.rs, added
+    // in 1.3.8): the copy failed with EISDIR and neither the macOS nor the
+    // Linux build got past it.
+    let dir = app.path().resource_dir().ok()?;
+    [dir.join("host").join(name), dir.join(name)]
+        .into_iter()
+        .find(|p| p.exists())
 }
 
 /// Stops the detached host, if one is running.
