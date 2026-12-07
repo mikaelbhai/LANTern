@@ -1,0 +1,96 @@
+# Builds the Linux packages (.deb and .AppImage), which cannot be built on the
+# Windows machine the rest of LANTern is developed on: Tauri links against the
+# system's GTK and WebKitGTK, so it has to be compiled on Linux.
+#
+# Kept apart from release.yml on purpose. The macOS job there has failed on
+# its own for reasons that have nothing to do with Linux, and a shared file
+# would let one platform's red build hide the other's.
+#
+# Push a tag and the packages appear on that tag's release.
+name: Linux build
+
+on:
+  push:
+    tags: ['v*']
+  # So it can be tried on a branch without cutting a release first.
+  workflow_dispatch:
+
+jobs:
+  linux:
+    # 22.04 and not latest: an AppImage runs on systems with a glibc at least
+    # as new as the one it was built against, so building on the oldest
+    # runner still supported is what lets it run on the most distributions.
+    runs-on: ubuntu-22.04
+
+    # Attaching to a release is a write to the repository; the default token is
+    # read-only. Without this the build succeeds and the upload 403s at the end.
+    permissions:
+      contents: write
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 20
+          cache: npm
+
+      # What Tauri 2 links against, plus libxdo for input handling and
+      # patchelf, which the AppImage step needs.
+      - name: System libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential pkg-config curl wget file patchelf \
+            libwebkit2gtk-4.1-dev libgtk-3-dev libssl-dev libxdo-dev \
+            libayatana-appindicator3-dev librsvg2-dev
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+
+      - run: npm ci
+
+      # The detached file server, built before the app. The empty placeholder
+      # comes first on purpose: tauri-build refuses to compile while a declared
+      # resource is missing, and building this binary compiles the library it
+      # depends on, so without it the build would be waiting on its own output.
+      - name: Detached host
+        run: |
+          mkdir -p src-tauri/binaries
+          touch src-tauri/binaries/lantern-host
+          cd src-tauri
+          cargo build --release -p lantern-host
+          cp target/release/lantern-host binaries/lantern-host
+
+      - name: Build
+        run: npx tauri build --bundles deb,appimage
+        env:
+          CI: true
+          # AppImage tooling is itself an AppImage and wants FUSE, which the
+          # runner does not have; extracting it instead works everywhere.
+          APPIMAGE_EXTRACT_AND_RUN: 1
+          NO_STRIP: true
+
+      - name: Name the packages after the version
+        id: named
+        run: |
+          version=$(node -p "require('./package.json').version")
+          mkdir out
+          cp "$(find src-tauri/target/release/bundle/deb -name '*.deb' | head -1)" "out/LANTern_${version}_amd64.deb"
+          cp "$(find src-tauri/target/release/bundle/appimage -name '*.AppImage' | head -1)" "out/LANTern_${version}_amd64.AppImage"
+          ls -l out
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: linux-packages
+          path: out/*
+
+      # Only when a tag was pushed; a manual run just leaves the artifacts.
+      - name: Attach to the release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: out/*
