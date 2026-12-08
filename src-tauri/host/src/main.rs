@@ -130,6 +130,7 @@ async fn main() {
     // system account when it starts with the computer, and cannot find a
     // person's ffmpeg by itself.
     lantern_lib::audiotrack::set_data_dir(&args.data_dir);
+    lantern_lib::server::init(&args.data_dir);
     let thumbs = args.data_dir.join("thumbnails");
     state.with(|s| {
         s.shares = restored;
@@ -138,6 +139,8 @@ async fn main() {
         s.thumb_dir = Some(thumbs);
     });
 
+    // A server has something to serve as soon as it is on: its own store.
+    let live = live + usize::from(lantern_lib::server::prepare(&state));
     if live == 0 {
         // Nothing to serve. Exiting is more honest than sitting on a port.
         eprintln!("lantern-host: nothing is published; not starting");

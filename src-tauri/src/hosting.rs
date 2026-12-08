@@ -48,6 +48,8 @@ pub fn router(state: AppState) -> Router {
     // Browser guests: the page, and the small API behind it. Before the slug
     // routes, so no published folder can be named "guest" and shadow them.
     let router = crate::guest::routes(router);
+    // Server mode: answers 404 to everything until its marker file exists.
+    let router = crate::server::routes(router);
     router
         .route("/:slug", get(serve_root))
         // `/media/` as well as `/media`. The wildcard below does not match an

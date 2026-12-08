@@ -21,6 +21,7 @@ import { Button, Empty, IconButton } from '../../components/ui';
 import { api } from '../../lib/bridge';
 import { useStore } from '../../lib/store';
 import { cn, formatBytes } from '../../lib/utils';
+import { ServerBackup } from './ServerBackup';
 
 interface Share {
   slug: string;
@@ -212,6 +213,8 @@ export function PeerFolders() {
           {loading ? 'Looking…' : 'Refresh'}
         </Button>
       </div>
+
+      <ServerBackup />
 
       <div className="flex-1 scroll-y p-4">
         {withFolders.length === 0 ? (

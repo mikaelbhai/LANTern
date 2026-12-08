@@ -23,6 +23,7 @@ mod discovery;
 mod ebml;
 pub mod hosting;
 pub mod guest;
+pub mod server;
 mod library;
 mod identity;
 mod input;
@@ -216,6 +217,9 @@ pub fn run() {
             commands::files_offer,
             commands::files_accept,
             commands::media_sync_start,
+            commands::server_probe,
+            commands::server_backup_start,
+            commands::server_backup_stop,
             commands::media_synced_ids,
             commands::media_sync_remove,
             commands::media_sync_remove_local,

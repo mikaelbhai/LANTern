@@ -590,6 +590,11 @@ export const api = {
         // The host's rating travels with the copy.
         minAge: item.minAge ?? null,
       }),
+    /** Whether a peer runs server mode, and so takes backups of this Theatre. */
+    serverProbe: (peerId: string) => call<boolean>('server_probe', { peerId }).catch(() => false),
+    /** Pushes this device's published media to that server; progress is `server:backup`. */
+    backupStart: (peerId: string) => call<void>('server_backup_start', { peerId }),
+    backupStop: () => call<void>('server_backup_stop'),
     /** Original item ids that already have a local, synced copy. */
     syncedIds: () => call<string[]>('media_synced_ids'),
     /** Deletes a synced copy and drops it off Theatre's shelf. */

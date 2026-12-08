@@ -260,6 +260,7 @@ pub fn boot(app: AppHandle, state: AppState) {
                         s.db = Some(conn);
                     });
                     crate::ownerkey::set_dir(&state, &dir);
+                    crate::server::init(&dir);
                     crate::ownerkey::load(&state);
                 }
                 Err(e) => eprintln!("history store unavailable: {e}"),
@@ -298,6 +299,7 @@ pub fn boot(app: AppHandle, state: AppState) {
             });
             let _ = app.emit("host:changed", &all);
         }
+        crate::server::prepare(&state);
         shares::watch(app.clone(), (*state).clone());
     }
 
@@ -1696,6 +1698,27 @@ pub fn files_offer(
 /// Returns the transfer id straight away, generated here rather than in
 /// `sync_media`, so the frontend can watch progress on it before the
 /// download has even started.
+/// Whether a peer is running server mode and so takes backups.
+#[tauri::command]
+pub async fn server_probe(state: State<'_, AppState>, peer_id: String) -> Res<bool> {
+    Ok(crate::server::probe(&state, &peer_id).await)
+}
+
+/// Starts pushing this device's published media to a server peer. Progress
+/// arrives as `server:backup` events; the answer here is only that it began.
+#[tauri::command]
+pub fn server_backup_start(app: AppHandle, state: State<'_, AppState>, peer_id: String) {
+    let owned = (*state).clone();
+    tauri::async_runtime::spawn(async move {
+        let _ = crate::server::backup(app, owned, peer_id).await;
+    });
+}
+
+#[tauri::command]
+pub fn server_backup_stop() {
+    crate::server::cancel_backup();
+}
+
 #[tauri::command]
 pub fn media_sync_start(
     app: AppHandle,
