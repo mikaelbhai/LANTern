@@ -108,6 +108,65 @@ export function splitSequel(title: string): { base: string; ordinal: number | nu
   return { base: trimmed, ordinal: null };
 }
 
+/**
+ * Story order for the sagas whose files say nothing about it.
+ *
+ * "Harry Potter And The Goblet Of Fire" has no year and no number in its name,
+ * so a saga of them fell back to the alphabet - Goblet first, Sorcerer's Stone
+ * last. Nothing in a filename knows where a film sits in its story, so the
+ * well-known ones are written down: each franchise is the words every one of its
+ * titles shares, and each film is a pattern, in the order the story runs.
+ * Anything not listed keeps the number, year, then alphabet rule below.
+ */
+const STORY: { franchise: RegExp; order: RegExp[] }[] = [
+  {
+    franchise: /harry potter/,
+    order: [
+      /sorcerer|philosopher/,
+      /chamber of secrets/,
+      /prisoner of azkaban/,
+      /goblet of fire/,
+      /order of the phoenix/,
+      /half blood prince/,
+      /deathly hallows.*(part 1|part i|pt 1)/,
+      /deathly hallows.*(part 2|part ii|pt 2)/,
+    ],
+  },
+  {
+    franchise: /lord of the rings/,
+    order: [/fellowship/, /two towers/, /return of the king/],
+  },
+  {
+    franchise: /the hobbit/,
+    order: [/unexpected journey/, /desolation of smaug/, /battle of the five armies/],
+  },
+  {
+    franchise: /star wars/,
+    order: [
+      /phantom menace/,
+      /attack of the clones/,
+      /revenge of the sith/,
+      /new hope/,
+      /empire strikes back/,
+      /return of the jedi/,
+      /force awakens/,
+      /last jedi/,
+      /rise of skywalker/,
+    ],
+  },
+];
+
+/** Where a film sits in its story, with the franchise it belongs to, if it is a known one. */
+function storyPlace(title: string): { franchise: number; at: number } | null {
+  const plain = title.toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
+  for (let f = 0; f < STORY.length; f++) {
+    if (!STORY[f].franchise.test(plain)) continue;
+    const at = STORY[f].order.findIndex((p) => p.test(plain));
+    return at < 0 ? null : { franchise: f, at };
+  }
+  return null;
+}
+
 const normalise = (s: string) => s.toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
 
 export const seriesKey = (name: string) => `series:${normalise(name)}`;
@@ -163,6 +222,10 @@ export function groupLibrary(items: MediaItem[], overrides: Overrides): Grouping
       if (kind === 'series') {
         return (a.season ?? 0) - (b.season ?? 0) || (a.episode ?? 0) - (b.episode ?? 0);
       }
+      // The story first, where it is known, and only between films of one story.
+      const pa = storyPlace(a.title);
+      const pb = storyPlace(b.title);
+      if (pa && pb && pa.franchise === pb.franchise && pa.at !== pb.at) return pa.at - pb.at;
       const oa = splitSequel(a.title).ordinal;
       const ob = splitSequel(b.title).ordinal;
       // An explicit sequel marker beats everything else when both titles

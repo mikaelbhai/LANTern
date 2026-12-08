@@ -928,7 +928,9 @@ fn parse_title(rel: &str) -> Parsed {
         };
     }
 
-    let title = clean(stem);
+    // Films only: a series name is a key other things are grouped by, and what
+    // the episodes of one show are called is not for this to second-guess.
+    let title = tidy(&clean(stem));
     Parsed {
         // Short files read as clips; the distinction only drives which row
         // they land in, so filename length is a good enough signal on its own.
@@ -1387,6 +1389,55 @@ fn clean(raw: &str) -> String {
     kept.join(" ").trim().to_string()
 }
 
+/// Words a title keeps in lower case unless they open it.
+const SMALL_WORDS: [&str; 17] = [
+    "a", "an", "and", "the", "of", "in", "on", "to", "for", "at", "by", "or", "vs", "with", "from", "into", "as",
+];
+
+/// Edition tags that a release shouts at the end of a name.
+const EDITIONS: [&str; 6] = ["extended", "unrated", "uncut", "remastered", "theatrical", "imax"];
+
+/// Makes a title read as a title.
+///
+/// Releases write "Harry Potter And The Goblet Of Fire" in one file and "Harry
+/// Potter and the Prisoner of Azkaban" in the next, and a saga's sheet showed the
+/// two side by side, with "Sorcerers Stone EXTENDED" shouted at the end. Found
+/// reading a real collection, not a list of rules.
+///
+/// Only a name that is already in Title Case is touched: one somebody typed in
+/// lower case, or with their own mix, is theirs. Capitalisation never reaches a
+/// key (`title_key` folds it), so nothing keyed on a title moves.
+fn tidy(title: &str) -> String {
+    let words: Vec<&str> = title.split(' ').filter(|w| !w.is_empty()).collect();
+    let titled = |w: &&str| w.chars().next().map_or(true, |c| !c.is_alphabetic() || c.is_uppercase());
+    if words.len() < 2 || !words.iter().all(titled) {
+        return title.to_string();
+    }
+
+    let mut out: Vec<String> = Vec::with_capacity(words.len());
+    let mut edition: Option<String> = None;
+    for (i, w) in words.iter().enumerate() {
+        let lower = w.to_lowercase();
+        // The last word, in capitals, naming a cut: an edition, not a title.
+        if i == words.len() - 1 && i > 0 && EDITIONS.contains(&lower.as_str()) && w.chars().all(|c| !c.is_lowercase()) {
+            let mut c = lower.chars();
+            edition = c.next().map(|f| format!("({}{})", f.to_uppercase(), c.as_str()));
+            continue;
+        }
+        let after_colon = out.last().is_some_and(|p| p.ends_with(':'));
+        if i > 0 && !after_colon && SMALL_WORDS.contains(&lower.as_str()) {
+            out.push(lower);
+        } else if lower == "sorcerers" || lower == "philosophers" {
+            // The possessive the filename had no way to write.
+            out.push(format!("{}'s", &w[..w.len() - 1]));
+        } else {
+            out.push((*w).to_string());
+        }
+    }
+    out.extend(edition);
+    out.join(" ")
+}
+
 
 /// Percent-encodes a single path segment for use in a URL.
 pub(crate) fn percent_encode(segment: &str) -> String {
@@ -1404,7 +1455,20 @@ pub(crate) fn percent_encode(segment: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{clean, parse_quality};
+    use super::{clean, parse_quality, tidy};
+
+    #[test]
+    fn a_title_in_title_case_reads_as_a_title() {
+        assert_eq!(tidy("Harry Potter And The Goblet Of Fire"), "Harry Potter and the Goblet of Fire");
+        assert_eq!(tidy("Harry Potter And The Sorcerers Stone EXTENDED"), "Harry Potter and the Sorcerer's Stone (Extended)");
+        assert_eq!(tidy("The Lord Of The Rings"), "The Lord of the Rings");
+        assert_eq!(tidy("Star Wars: A New Hope"), "Star Wars: A New Hope");
+        // Somebody's own writing is left alone.
+        assert_eq!(tidy("my holiday in Spain"), "my holiday in Spain");
+        assert_eq!(tidy("Harry Potter and the Prisoner of Azkaban"), "Harry Potter and the Prisoner of Azkaban");
+        // A one-word name that happens to be an edition is a name.
+        assert_eq!(tidy("EXTENDED"), "EXTENDED");
+    }
 
     /// Real names from a real library — the ones that were showing verbatim.
     #[test]
