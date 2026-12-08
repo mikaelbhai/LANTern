@@ -207,7 +207,7 @@ async function admitted() {
 
   connect(0);
   void measure();
-  window.setInterval(() => void measure(), 10_000);
+  window.setInterval(() => void measure(), 30_000);
   resolveReady?.();
   resolveReady = null;
 }
@@ -427,6 +427,25 @@ function progressMap(): Record<string, number> {
   }
 }
 
+/**
+ * Points every address in an item at the name this tab used to reach the host.
+ *
+ * A host writes its own address into what it publishes, and the tab may have
+ * arrived by another: a name, the other of two interfaces, a router that lists
+ * films under a name it has no way to know the address of. The port is kept,
+ * because a router serves its media on a different one from the page.
+ */
+function viaThisHost<T>(value: T): T {
+  if (typeof value === 'string') {
+    return value.replace(/^http:\/\/[^/:]+/, `http://${location.hostname}`) as T;
+  }
+  if (Array.isArray(value)) return value.map(viaThisHost) as T;
+  if (value && typeof value === 'object') {
+    return Object.fromEntries(Object.entries(value).map(([k, v]) => [k, viaThisHost(v)])) as T;
+  }
+  return value;
+}
+
 async function library(): Promise<MediaItem[]> {
   const shares = await getJson<{ slug: string; mode: string }[]>('/shares.json').catch(() => []);
   const saved = progressMap();
@@ -441,7 +460,7 @@ async function library(): Promise<MediaItem[]> {
   const others = await getJson<(MediaItem & { ownerName?: string })[]>('/guest/api/library').catch(
     () => [],
   );
-  return [...own.flat(), ...others].map((item) => ({
+  return [...own.flat().map(viaThisHost), ...others].map((item) => ({
     ...item,
     // Every title is the host's to the guest, which is who it streams from.
     peerId: snapshot.hostId,
