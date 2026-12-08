@@ -18,6 +18,7 @@ import { TABS, TAB_STOPS, TvTabs } from './TvTabs';
 import { intentOf } from './remote';
 import { movieTiles, showTiles, type Tile } from './tvShelves';
 import { UNIT } from './units';
+import { oneOfEach } from '../lib/titles';
 
 /**
  * How long to keep saying "looking" before saying "nothing".
@@ -66,7 +67,7 @@ export function TvApp() {
       const list = (await api.media.list()) ?? [];
       // What the host has not cleared for this device is not listed at all:
       // there is nobody here to ask, and a padlock on a remote is a dead end.
-      setItems(list.filter((i) => !i.locked));
+      setItems(oneOfEach(list.filter((i) => !i.locked)));
     } finally {
       setLoading(false);
     }

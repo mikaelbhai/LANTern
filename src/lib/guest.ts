@@ -430,13 +430,20 @@ function progressMap(): Record<string, number> {
 async function library(): Promise<MediaItem[]> {
   const shares = await getJson<{ slug: string; mode: string }[]>('/shares.json').catch(() => []);
   const saved = progressMap();
-  const lists = await Promise.all(
+  const own = await Promise.all(
     shares
       .filter((s) => s.mode === 'media')
       .map((s) => getJson<MediaItem[]>(`/${encodeURIComponent(s.slug)}/index.json`).catch(() => [])),
   );
-  return lists.flat().map((item) => ({
+  // What the host can see on its other devices. A guest can only reach the
+  // host, so these arrive addressed through it (`/guest/relay/...`); without
+  // them a host that publishes nothing itself showed an empty Theatre.
+  const others = await getJson<(MediaItem & { ownerName?: string })[]>('/guest/api/library').catch(
+    () => [],
+  );
+  return [...own.flat(), ...others].map((item) => ({
     ...item,
+    // Every title is the host's to the guest, which is who it streams from.
     peerId: snapshot.hostId,
     progressSec: saved[item.id] ?? 0,
   }));

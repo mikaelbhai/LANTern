@@ -213,6 +213,8 @@ pub fn routes(router: axum::Router<Arc<AppState>>) -> axum::Router<Arc<AppState>
             post(upload).layer(axum::extract::DefaultBodyLimit::disable()),
         )
         .route("/guest/api/leave", post(leave))
+        .route("/guest/api/library", get(library))
+        .route("/guest/relay/*rest", get(relay))
         .route("/guest/", get(asset_index))
         .route("/guest/*path", get(asset))
 }
@@ -861,6 +863,193 @@ async fn upload(
         .into_response()
 }
 
+/* ------------------------------------------------- other devices, by way of the host */
+
+/// Points every address in an item at the host instead of at the device that
+/// holds the file.
+///
+/// A browser guest can reach one machine: the one that served the page. The
+/// devices the host talks to may be on another subnet, behind another router, or
+/// on a tailnet the guest is not part of, so an address that works from the host
+/// is a dead end from the tab. Every string that addresses the peer's own server
+/// becomes a path on this one, and `relay` carries the request the rest of the
+/// way.
+fn through_host(value: &mut serde_json::Value, peer: &str) {
+    match value {
+        serde_json::Value::String(text) => {
+            if let Some(rest) = text.strip_prefix("http://") {
+                let path = rest.split_once('/').map(|(_, p)| p).unwrap_or("");
+                *text = format!("/guest/relay/{}/{path}", crate::media::percent_encode(peer));
+            }
+        }
+        serde_json::Value::Array(items) => items.iter_mut().for_each(|i| through_host(i, peer)),
+        serde_json::Value::Object(fields) => fields.values_mut().for_each(|f| through_host(f, peer)),
+        _ => {}
+    }
+}
+
+/// What the host can see on its other devices, addressed through the host.
+///
+/// Guest mode listed only the host's own published folders, so a host that holds
+/// nothing itself - a laptop that only watches - showed its guests an empty
+/// Theatre while every other device on the network was full of films. Found by
+/// opening guest mode on a machine with no folders of its own.
+///
+/// Only other devices' titles: the host's own come from its own index, where the
+/// per-caller rules already apply. A title the host itself is not allowed to
+/// watch is not listed.
+async fn library(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    if let Err(refusal) = admit(&headers) {
+        return refusal;
+    }
+    let (media, me) = state.with(|s| (s.media.clone(), s.device_id.clone()));
+    let items: Vec<serde_json::Value> = media
+        .into_iter()
+        .filter_map(|mut item| {
+            let peer = item.get("peerId").and_then(|v| v.as_str())?.to_string();
+            // Another guest is not a library, and the host's own titles are
+            // served directly.
+            if peer == me || peer.starts_with("guest:") {
+                return None;
+            }
+            if item.get("locked").and_then(|v| v.as_bool()) == Some(true) {
+                return None;
+            }
+            through_host(&mut item, &peer);
+            Some(item)
+        })
+        .collect();
+    (
+        [
+            (header::CONTENT_TYPE, "application/json"),
+            (header::CACHE_CONTROL, "no-store"),
+        ],
+        serde_json::to_string(&items).unwrap_or_else(|_| "[]".into()),
+    )
+        .into_response()
+}
+
+/// Carries a guest's request to another device's file server and streams the
+/// answer back, byte ranges included, so a film seeks the way it does from the
+/// host's own folders.
+///
+/// Only a device this host knows, only its file server, only `GET`, and never a
+/// path that climbs: this is a door from a browser to a machine nobody told the
+/// browser about, and everything it is allowed to ask for is a title the host
+/// already lists.
+async fn relay(State(state): State<Arc<AppState>>, headers: HeaderMap, uri: axum::http::Uri) -> Response {
+    if let Err(refusal) = admit(&headers) {
+        return refusal;
+    }
+    let Some(after) = uri.path().strip_prefix("/guest/relay/") else {
+        return refuse(StatusCode::NOT_FOUND, "No such route.");
+    };
+    let (peer_raw, tail) = after.split_once('/').unwrap_or((after, ""));
+    let peer = percent_encoding::percent_decode_str(peer_raw).decode_utf8_lossy().to_string();
+    let me = state.with(|s| s.device_id.clone());
+    if peer.is_empty() || peer == me || peer.starts_with("guest:") {
+        return refuse(StatusCode::NOT_FOUND, "Not found");
+    }
+    // The key that device issued the host, so it answers as it does for the host.
+    let key = state.with(|s| s.held_keys.get(&peer).cloned());
+    let Some(target) = relay_target(tail, uri.query().unwrap_or(""), key.as_deref()) else {
+        return refuse(StatusCode::NOT_FOUND, "Not found");
+    };
+
+    let Some((host, port)) = crate::library::reachable_address(&state, &peer).await else {
+        return refuse(StatusCode::BAD_GATEWAY, "That device is not reachable from the host.");
+    };
+    proxy(&host, port, &target, headers.get(header::RANGE).and_then(|v| v.to_str().ok())).await
+}
+
+/// The request line's target for the other device, or `None` for a path that
+/// is not a title's.
+///
+/// Each segment is judged on its own: `..` as a whole segment is the climb,
+/// whereas a file called "Wait...mkv" is only a name. The key is added unless
+/// the guest supplied one, which it has no way to know.
+fn relay_target(tail: &str, query: &str, key: Option<&str>) -> Option<String> {
+    let decode = |s: &str| percent_encoding::percent_decode_str(s).decode_utf8_lossy().to_string();
+    let climbs = tail.split('/').any(|seg| {
+        let d = decode(seg);
+        d == ".." || d == "." || d.contains('/') || d.contains('\\') || d.contains('\r') || d.contains('\n')
+    });
+    if tail.is_empty() || climbs {
+        return None;
+    }
+    // A guest's own `k=` is dropped rather than trusted: the key is the host's.
+    let mut parts: Vec<String> = query
+        .split('&')
+        .filter(|p| !p.is_empty() && !p.starts_with("k="))
+        .map(str::to_string)
+        .collect();
+    if let Some(key) = key {
+        parts.push(format!("k={key}"));
+    }
+    Some(if parts.is_empty() {
+        format!("/{tail}")
+    } else {
+        format!("/{tail}?{}", parts.join("&"))
+    })
+}
+
+/// `GET target` from a file server, streamed back as it arrives, with the
+/// status and the headers a player needs to size and seek it.
+async fn proxy(host: &str, port: u16, target: &str, range: Option<&str>) -> Response {
+    use tokio::io::{AsyncBufReadExt, BufReader};
+
+    let connect = tokio::time::timeout(Duration::from_secs(5), tokio::net::TcpStream::connect((host, port)));
+    let Ok(Ok(mut upstream)) = connect.await else {
+        return refuse(StatusCode::BAD_GATEWAY, "That device did not answer.");
+    };
+    let mut request = format!("GET {target} HTTP/1.0\r\nHost: {host}:{port}\r\nConnection: close\r\n");
+    if let Some(range) = range {
+        // Printable ascii only, or it is not a header but a way to write another.
+        if range.bytes().all(|b| (0x20..0x7f).contains(&b)) {
+            request.push_str(&format!("Range: {range}\r\n"));
+        }
+    }
+    request.push_str("\r\n");
+    if upstream.write_all(request.as_bytes()).await.is_err() {
+        return refuse(StatusCode::BAD_GATEWAY, "That device did not answer.");
+    }
+
+    let mut reader = BufReader::new(upstream);
+    let mut status_line = String::new();
+    if reader.read_line(&mut status_line).await.unwrap_or(0) == 0 {
+        return refuse(StatusCode::BAD_GATEWAY, "That device did not answer.");
+    }
+    let code = status_line
+        .split_whitespace()
+        .nth(1)
+        .and_then(|c| c.parse::<u16>().ok())
+        .and_then(|c| StatusCode::from_u16(c).ok())
+        .unwrap_or(StatusCode::BAD_GATEWAY);
+
+    let mut response = Response::builder().status(code);
+    loop {
+        let mut line = String::new();
+        if reader.read_line(&mut line).await.unwrap_or(0) == 0 || line.trim().is_empty() {
+            break;
+        }
+        let Some((name, value)) = line.split_once(':') else { continue };
+        let name = name.trim().to_ascii_lowercase();
+        // What a player needs to size and seek the stream, and nothing the other
+        // device might say about itself.
+        if matches!(
+            name.as_str(),
+            "content-type" | "content-length" | "content-range" | "accept-ranges" | "content-disposition"
+        ) {
+            response = response.header(name, value.trim());
+        }
+    }
+    let body = Body::from_stream(tokio_util::io::ReaderStream::new(reader));
+    response
+        .header(header::CACHE_CONTROL, "no-store")
+        .body(body)
+        .unwrap_or_else(|_| refuse(StatusCode::BAD_GATEWAY, "Bad answer from that device."))
+}
+
 async fn leave(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
     if let Some(token) = token_of(&headers) {
         detach_guest(&state, &token);
@@ -1066,6 +1255,112 @@ mod tests {
         // cannot be used to probe the table.
         headers.insert(header::COOKIE, HeaderValue::from_str(&format!("{COOKIE}=../x")).unwrap());
         assert_eq!(token_of(&headers), None);
+    }
+
+    #[test]
+    fn another_devices_addresses_become_paths_on_the_host() {
+        let mut item = serde_json::json!({
+            "title": "Coraline",
+            "streamUrl": "http://192.168.67.5:7981/media/Movies/Coraline%20(2009)/c.mp4",
+            "posterUrl": "http://192.168.67.5:7981/media/Movies/Coraline%20(2009)/c.mp4?thumb=1",
+            "subtitles": [{ "label": "English", "url": "http://192.168.67.5:7981/media/s.srt" }],
+            "durationSec": 6036.0
+        });
+        through_host(&mut item, "peer-1");
+        assert_eq!(item["streamUrl"], "/guest/relay/peer-1/media/Movies/Coraline%20(2009)/c.mp4");
+        assert_eq!(item["posterUrl"], "/guest/relay/peer-1/media/Movies/Coraline%20(2009)/c.mp4?thumb=1");
+        assert_eq!(item["subtitles"][0]["url"], "/guest/relay/peer-1/media/s.srt");
+        assert_eq!(item["durationSec"], 6036.0, "only addresses are rewritten");
+    }
+
+    #[test]
+    fn the_relay_only_asks_for_a_path_that_stays_inside_the_share() {
+        assert_eq!(relay_target("media/a.mp4", "", None).as_deref(), Some("/media/a.mp4"));
+        // A name with dots in it is a name.
+        assert_eq!(relay_target("media/Wait...mkv", "", None).as_deref(), Some("/media/Wait...mkv"));
+        for bad in ["", "media/../x", "media/%2e%2e/x", "media/%2E%2E/x", "media/a%2Fb", "media/a%5Cb", "media/a%0d%0ab", "./x"] {
+            assert_eq!(relay_target(bad, "", None), None, "{bad} was let through");
+        }
+    }
+
+    #[test]
+    fn the_host_key_is_added_and_a_guests_own_is_not_trusted() {
+        assert_eq!(
+            relay_target("media/a.mp4", "audio=2", Some("host-key")).as_deref(),
+            Some("/media/a.mp4?audio=2&k=host-key")
+        );
+        assert_eq!(
+            relay_target("media/a.mp4", "k=forged&thumb=1", Some("host-key")).as_deref(),
+            Some("/media/a.mp4?thumb=1&k=host-key")
+        );
+        assert_eq!(relay_target("media/a.mp4", "k=forged", None).as_deref(), Some("/media/a.mp4"));
+    }
+
+    /// A real file server, asked through the relay: a seek must come back as the
+    /// bytes asked for, with the headers a player needs. This is what a film
+    /// from another device depends on to start part-way in.
+    #[tokio::test]
+    async fn a_range_is_carried_to_the_other_device_and_streamed_back() {
+        use axum::body::to_bytes;
+        use crate::model::{now_ms, Share, ShareMode};
+
+        let root = std::env::temp_dir().join(format!("lantern-relay-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&root).unwrap();
+        let data: Vec<u8> = (0..20_000u32).map(|n| (n % 251) as u8).collect();
+        std::fs::write(root.join("big.bin"), &data).unwrap();
+
+        let state = AppState::new();
+        state.with(|s| {
+            s.device_id = "peer-1".into();
+            s.trust_local_requests = false;
+            s.shares.push(Share {
+                id: "t".into(),
+                name: "Test".into(),
+                path: root.to_string_lossy().to_string(),
+                slug: "test".into(),
+                mode: ShareMode::Files,
+                running: true,
+                require_phrase: false,
+                phrase: None,
+                allow_upload: false,
+                unlisted: false,
+                audience: Vec::new(),
+                file_count: 1,
+                total_bytes: data.len() as u64,
+                created_at: now_ms(),
+                requests: 0,
+                bytes_served: 0,
+                active_viewers: 0,
+                last_request_at: None,
+            })
+        });
+        let port = {
+            let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            probe.local_addr().unwrap().port()
+        };
+        tokio::spawn(async move {
+            let _ = crate::hosting::serve(state, port).await;
+        });
+        tokio::time::sleep(Duration::from_millis(300)).await;
+
+        let whole = proxy("127.0.0.1", port, "/test/big.bin", None).await;
+        assert_eq!(whole.status(), StatusCode::OK);
+        assert_eq!(whole.headers()[header::CONTENT_LENGTH], "20000");
+        let body = to_bytes(whole.into_body(), usize::MAX).await.unwrap();
+        assert_eq!(&body[..], &data[..], "the whole file arrives intact");
+
+        let part = proxy("127.0.0.1", port, "/test/big.bin", Some("bytes=1000-1999")).await;
+        assert_eq!(part.status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(part.headers()[header::CONTENT_RANGE], "bytes 1000-1999/20000");
+        let body = to_bytes(part.into_body(), usize::MAX).await.unwrap();
+        assert_eq!(&body[..], &data[1000..2000]);
+
+        let missing = proxy("127.0.0.1", port, "/test/nope.bin", None).await;
+        assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+
+        let dead = proxy("127.0.0.1", 1, "/test/big.bin", None).await;
+        assert_eq!(dead.status(), StatusCode::BAD_GATEWAY);
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]

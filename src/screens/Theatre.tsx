@@ -63,6 +63,7 @@ import { useLocalStorage } from '../lib/hooks';
 import { isAndroid } from '../lib/picker';
 import { useStore } from '../lib/store';
 import { isContinuing, isFinished } from '../lib/watched';
+import { isSyncedCopy, oneOfEach } from '../lib/titles';
 import { mergeOverrides, ownChoices, usePeerOverrides } from '../lib/peerCollections';
 import { cn, formatBytes } from '../lib/utils';
 import type { MediaItem, RatingsStatus, WatchParty } from '../lib/types';
@@ -1269,44 +1270,6 @@ function SearchBox({ value, onChange }: { value: string; onChange: (v: string) =
       />
     </div>
   );
-}
-
-/** A title stored on this device by Sync, rather than one streamed from somewhere. */
-export const isSyncedCopy = (item: MediaItem): boolean =>
-  (!!item.streamUrl && item.streamUrl.includes('/lantern-synced/')) || item.id.startsWith('synced:');
-
-/** What a title is wherever it is kept; the same rule as `media::title_key`. */
-const titleKeyOf = (item: MediaItem): string => {
-  const plain = (item.series ?? item.title).toLowerCase().replace(/[^\p{L}\p{N}]/gu, '');
-  return item.season != null && item.episode != null
-    ? `${plain}|s${item.season}e${item.episode}`
-    : plain;
-};
-
-/**
- * One entry per title: a copy synced onto this device is hidden while the
- * device it came from is still listing the original.
- *
- * Both were listed, so syncing "Episode 2" turned a series of three into five
- * rows - the same two episodes twice, once with a tick and once without. The
- * original stays because it carries the tick that removes the copy; the copy
- * takes its place the moment the other device goes away, which is what it is
- * for, and progress follows the title rather than the entry.
- */
-function oneOfEach(list: MediaItem[]): MediaItem[] {
-  const streamed = new Map<string, MediaItem[]>();
-  for (const i of list) {
-    if (!i.peerId || isSyncedCopy(i)) continue;
-    const key = titleKeyOf(i);
-    streamed.set(key, [...(streamed.get(key) ?? []), i]);
-  }
-  return list.filter((i) => {
-    if (!isSyncedCopy(i)) return true;
-    // The same cut, not another film that shares a name.
-    return !(streamed.get(titleKeyOf(i)) ?? []).some(
-      (o) => !o.durationSec || !i.durationSec || Math.abs(o.durationSec - i.durationSec) <= 30,
-    );
-  });
 }
 
 /**
